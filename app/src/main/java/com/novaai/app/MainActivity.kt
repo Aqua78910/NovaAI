@@ -246,7 +246,6 @@ LaunchedEffect(model) {
             }
         }
     }
-}
 
 private fun askNova(
     endpoint: String,
