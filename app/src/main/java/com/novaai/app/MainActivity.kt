@@ -1,0 +1,108 @@
+package com.novaai.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class ChatLine(val role: String, val text: String)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { NovaApp() }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NovaApp() {
+    var endpoint by remember { mutableStateOf("https://api.openai.com/v1/chat/completions") }
+    var apiKey by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("gpt-4o-mini") }
+    var message by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("Онлайн: укажи совместимый API и ключ. Офлайн-движок пока не встроен.") }
+    val lines = remember { mutableStateListOf<ChatLine>() }
+    val scope = rememberCoroutineScope()
+
+    MaterialTheme {
+        Scaffold(topBar = { TopAppBar(title = { Text("Nova AI") }) }) { pad ->
+            Column(Modifier.fillMaxSize().padding(pad).padding(16.dp)) {
+                Text("Твой персональный AI-помощник")
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(endpoint, { endpoint = it }, label = { Text("API endpoint") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(model, { model = it }, label = { Text("Модель") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(apiKey, { apiKey = it }, label = { Text("API key") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                Text(status, style = MaterialTheme.typography.bodySmall)
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                    items(lines) { line ->
+                        Card(Modifier.fillMaxWidth().padding(vertical = 4.dp), shape = RoundedCornerShape(12.dp)) {
+                            Column(Modifier.padding(10.dp)) {
+                                Text(if (line.role == "user") "Вы" else "Nova AI", style = MaterialTheme.typography.labelMedium)
+                                Text(line.text)
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(message, { message = it }, label = { Text("Напиши сообщение") }, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val prompt = message.trim()
+                        if (prompt.isNotEmpty() && !busy) {
+                            lines.add(ChatLine("user", prompt)); message = ""; busy = true
+                            scope.launch {
+                                try {
+                                    val answer = withContext(Dispatchers.IO) { askNova(endpoint, apiKey, model, prompt) }
+                                    lines.add(ChatLine("assistant", answer)); status = "Ответ получен"
+                                } catch (e: Exception) {
+                                    status = "Ошибка: ${e.message ?: "не удалось подключиться"}"
+                                } finally { busy = false }
+                            }
+                        }
+                    },
+                    enabled = !busy && message.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (busy) "Отправка..." else "Отправить") }
+            }
+        }
+    }
+}
+
+private fun askNova(endpoint: String, key: String, model: String, prompt: String): String {
+    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 20000
+        readTimeout = 60000
+        doOutput = true
+        setRequestProperty("Content-Type", "application/json")
+        if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
+    }
+    val body = JSONObject().apply {
+        put("model", model)
+        put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+    }.toString()
+    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+    val response = stream.bufferedReader().use { it.readText() }
+    if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}: $response")
+    return JSONObject(response).getJSONArray("choices").getJSONObject(0)
+        .getJSONObject("message").getString("content")
+}
