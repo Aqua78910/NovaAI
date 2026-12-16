@@ -107,9 +107,43 @@ LaunchedEffect(model) {
             )
         }) { pad ->
             Column(Modifier.fillMaxSize().padding(pad).padding(16.dp)) {
-                Text("Твой персональный AI-помощник")
                 var chatMenuExpanded by remember { mutableStateOf(false) }
+                var renameDialogOpen by remember { mutableStateOf(false) }
+                var renameText by remember { mutableStateOf("") }
 
+                if (renameDialogOpen) {
+                    AlertDialog(
+                        onDismissRequest = { renameDialogOpen = false },
+                        title = { Text("Переименовать чат") },
+                        text = {
+                            OutlinedTextField(
+                                value = renameText,
+                                onValueChange = { renameText = it },
+                                label = { Text("Название чата") },
+                                singleLine = true
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val index = chats.indexOfFirst { it.id == selectedChatId }
+                                val title = renameText.trim()
+                                if (index >= 0 && title.isNotEmpty()) {
+                                    val chat = chats[index]
+                                    chats[index] = chat.copy(title = title)
+                                    saveChats(prefs, chats.toList())
+                                }
+                                renameDialogOpen = false
+                            }) { Text("Сохранить") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { renameDialogOpen = false }) {
+                                Text("Отмена")
+                            }
+                        }
+                    )
+                }
+
+                Text("Твой персональный AI-помощник")
                 Box {
                     TextButton(onClick = { chatMenuExpanded = true }) {
                         Text("Чаты: " + (chats.firstOrNull { it.id == selectedChatId }?.title ?: "Новый чат"))
@@ -127,6 +161,44 @@ LaunchedEffect(model) {
                                     chatMenuExpanded = false
                                 }
                             )
+                        }
+                        Divider()
+                        DropdownMenuItem(
+                            text = { Text("Переименовать выбранный чат") },
+                            onClick = {
+                                renameText = chats.firstOrNull { it.id == selectedChatId }?.title ?: ""
+                                renameDialogOpen = true
+                                chatMenuExpanded = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Удалить выбранный чат") },
+                            onClick = {
+                                if (chats.size > 1 && !busy) {
+                                    chats.removeAll { it.id == selectedChatId }
+                                    val next = chats.first()
+                                    selectedChatId = next.id
+                                    saveChats(prefs, chats.toList())
+                                } else {
+                                    status = "Нельзя удалить последний чат или удалить чат во время ответа"
+                                }
+                                chatMenuExpanded = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Очистить сообщения") },
+                            onClick = {
+                                if (!busy) {
+                                    lines.clear()
+                                    val index = chats.indexOfFirst { it.id == selectedChatId }
+                                    if (index >= 0) {
+                                        chats[index] = ChatSession(selectedChatId, "Новый чат", emptyList())
+                                        saveChats(prefs, chats.toList())
+                                    }
+                                }
+                                chatMenuExpanded = false
+                            }
+                        )
                         }
                     }
                 }
