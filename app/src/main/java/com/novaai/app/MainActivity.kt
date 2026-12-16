@@ -70,7 +70,7 @@ fun NovaApp() {
                             lines.add(ChatLine("user", prompt)); message = ""; busy = true
                             scope.launch {
                                 try {
-                                    val answer = withContext(Dispatchers.IO) { askNova(endpoint, apiKey, model, prompt) }
+                                    val answer = withContext(Dispatchers.IO) { askNova(endpoint, apiKey, model, lines.toList()) }
                                     lines.add(ChatLine("assistant", answer)); status = "Ответ получен"
                                 } catch (e: Exception) {
                                     status = "Ошибка: ${e.message ?: "не удалось подключиться"}"
@@ -86,7 +86,12 @@ fun NovaApp() {
     }
 }
 
-private fun askNova(endpoint: String, key: String, model: String, prompt: String): String {
+private fun askNova(
+    endpoint: String,
+    key: String,
+    model: String,
+    history: List<ChatLine>
+): String {
     val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         connectTimeout = 20000
@@ -95,14 +100,27 @@ private fun askNova(endpoint: String, key: String, model: String, prompt: String
         setRequestProperty("Content-Type", "application/json")
         if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
     }
+
+    val messages = JSONArray()
+    history.forEach { line ->
+        messages.put(JSONObject().apply {
+            put("role", line.role)
+            put("content", line.text)
+        })
+    }
+
     val body = JSONObject().apply {
         put("model", model)
-        put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+        put("messages", messages)
     }.toString()
+
     conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
     val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
     val response = stream.bufferedReader().use { it.readText() }
-    if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}: $response")
+    if (conn.responseCode !in 200..299) {
+        throw IllegalStateException("HTTP ${conn.responseCode}: $response")
+    }
+
     return JSONObject(response).getJSONArray("choices").getJSONObject(0)
         .getJSONObject("message").getString("content")
 }
