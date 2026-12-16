@@ -4,6 +4,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val novaKeystorePath = System.getenv("NOVA_KEYSTORE_PATH")
+val novaKeystoreFile = novaKeystorePath?.let { file(it) }
+
 android {
     namespace = "com.novaai.app"
     compileSdk = 35
@@ -12,18 +15,42 @@ android {
         applicationId = "com.novaai.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.0.1"
     }
 
-    buildFeatures { compose = true }
+    signingConfigs {
+        if (novaKeystoreFile != null) {
+            create("nova") {
+                storeFile = novaKeystoreFile
+                storePassword = System.getenv("NOVA_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("NOVA_KEY_ALIAS")
+                keyPassword = System.getenv("NOVA_KEY_PASSWORD")
+                storeType = "PKCS12"
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (novaKeystoreFile != null) {
+                signingConfig = signingConfigs.getByName("nova")
+            }
+        }
+    }
+
+    buildFeatures {
+        compose = true
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions { jvmTarget = "17" }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
 }
 
 dependencies {
