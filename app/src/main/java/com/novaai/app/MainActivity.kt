@@ -31,11 +31,34 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NovaApp() {
-    var endpoint by remember { mutableStateOf("https://api.openai.com/v1/chat/completions") }
-    var apiKey by remember { mutableStateOf("") }
-    var model by remember { mutableStateOf("gpt-4o-mini") }
+val context = androidx.compose.ui.platform.LocalContext.current
+val prefs = remember {
+    context.getSharedPreferences("NovaSettings", android.content.Context.MODE_PRIVATE)
+}
+    var endpoint by remember {
+    mutableStateOf(
+        prefs.getString("endpoint", "https://api.openai.com/v1/chat/completions") ?: ""
+    )
+}
+var apiKey by remember {
+    mutableStateOf(prefs.getString("apiKey", "") ?: "")
+}
+var model by remember {
+    mutableStateOf(
+        prefs.getString("model", "gpt-4o-mini") ?: ""
+    )
+}
     var message by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
+LaunchedEffect(endpoint) {
+    prefs.edit().putString("endpoint", endpoint).apply()
+}
+LaunchedEffect(apiKey) {
+    prefs.edit().putString("apiKey", apiKey).apply()
+}
+LaunchedEffect(model) {
+    prefs.edit().putString("model", model).apply()
+}
+   var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Онлайн: укажи совместимый API и ключ. Офлайн-движок пока не встроен.") }
     val lines = remember { mutableStateListOf<ChatLine>() }
     val scope = rememberCoroutineScope()
