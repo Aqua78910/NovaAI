@@ -118,7 +118,12 @@ fun NovaApp() {
             ?: prefs.getString("apiKey", "") ?: "")
     }
     var model by remember {
-        mutableStateOf(prefs.getString("model", "@cf/meta/llama-3.1-8b-instruct-fast") ?: "")
+        mutableStateOf(
+            prefs.getString("model", null)?.let { saved ->
+                if (saved == "@cf/meta/llama-3.1-8b-instruct-fast")
+                    "@cf/zai-org/glm-4.7-flash" else saved
+            } ?: "@cf/zai-org/glm-4.7-flash"
+        )
     }
     var darkMode by remember { mutableStateOf(prefs.getBoolean("darkMode", true)) }
     var message by remember { mutableStateOf("") }
@@ -448,7 +453,31 @@ fun NovaApp() {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("API endpoint", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(endpoint, { endpoint = it }, singleLine = true)
-                    Text("Модель", color = Muted, fontSize = 12.sp)
+                    Text("Выбор модели", color = Muted, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { model = "@cf/zai-org/glm-4.7-flash" },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (model == "@cf/zai-org/glm-4.7-flash") Violet else Panel
+                            )
+                        ) {
+                            Text("Бесплатная", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { model = "@cf/zai-org/glm-5.3" },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (model == "@cf/zai-org/glm-5.3") Violet else Panel
+                            )
+                        ) {
+                            Text("Платная", fontSize = 12.sp)
+                        }
+                    }
+                    Text("ID модели (можно изменить вручную)", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(model, { model = it }, singleLine = true)
                     Text("API key", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(apiKey, { apiKey = it }, singleLine = true, visualTransformation = PasswordVisualTransformation())
