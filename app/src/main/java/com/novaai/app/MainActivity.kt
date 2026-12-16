@@ -1,15 +1,24 @@
 package com.novaai.app
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -24,19 +33,29 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.UUID
+import android.util.Base64
 
 private val Space = Color(0xFF080B18)
 private val Panel = Color(0xFF11182B)
@@ -44,8 +63,23 @@ private val Violet = Color(0xFF9B7BFF)
 private val Cyan = Color(0xFF58D9F5)
 private val Muted = Color(0xFF9AA7C2)
 
-data class ChatLine(val role: String, val text: String)
+private val novaModes = listOf(
+    "Обычный" to "Отвечай ясно, полезно и по делу.",
+    "Программист" to "Ты опытный программист. Объясняй решения, пиши надёжный код и отмечай важные нюансы.",
+    "Учитель" to "Ты терпеливый преподаватель. Объясняй пошагово, простым языком и проверяй понимание.",
+    "Аналитик" to "Ты аналитик. Структурируй факты, сравнивай варианты, указывай допущения и риски.",
+    "Писатель" to "Ты профессиональный автор. Пиши выразительно, грамотно и подстраивай стиль под задачу.",
+    "Творческий" to "Предлагай оригинальные идеи, необычные подходы и несколько вариантов, когда это полезно."
+)
+
+data class ChatLine(val role: String, val text: String, val attachmentName: String? = null)
 data class ChatSession(val id: String, val title: String, val lines: List<ChatLine>)
+private data class PickedAttachment(
+    val name: String,
+    val mime: String,
+    val imageBase64: String? = null,
+    val extractedText: String? = null
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,30 +88,107 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun securePreferences(context: Context): android.content.SharedPreferences {
+    val secureName = "NovaSecureSettings"
+    return try {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context,
+            secureName,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    } catch (_: Exception) {
+        context.getSharedPreferences("NovaSettings", Context.MODE_PRIVATE)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NovaApp() {
     val context = LocalContext.current
-    val prefs = remember {
-        context.getSharedPreferences("NovaSettings", Context.MODE_PRIVATE)
-    }
+    val prefs = remember { context.getSharedPreferences("NovaSettings", Context.MODE_PRIVATE) }
+    val secretPrefs = remember { securePreferences(context) }
     var endpoint by remember { mutableStateOf(prefs.getString("endpoint", "") ?: "") }
-    var apiKey by remember { mutableStateOf(prefs.getString("apiKey", "") ?: "") }
+    var apiKey by remember {
+        mutableStateOf(secretPrefs.getString("apiKey", null)
+            ?: prefs.getString("apiKey", "") ?: "")
+    }
     var model by remember {
         mutableStateOf(prefs.getString("model", "@cf/meta/llama-3.1-8b-instruct-fast") ?: "")
     }
     var darkMode by remember { mutableStateOf(prefs.getBoolean("darkMode", true)) }
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Готов к работе. Настрой API, чтобы начать диалог.") }
+    var status by remember { mutableStateOf("NOVA готова. Выбери режим и начни диалог.") }
     var settingsOpen by remember { mutableStateOf(false) }
-    var renameOpen by remember { mutableStateOf(false) }
-    var renameValue by remember { mutableStateOf("") }
+    var selectedMode by remember { mutableStateOf("Обычный") }
+    var modeMenuOpen by remember { mutableStateOf(false) }
+    var attachment by remember { mutableStateOf<PickedAttachment?>(null) }
+    var voiceListening by remember { mutableStateOf(false) }
+    var speakReplies by remember { mutableStateOf(true) }
+    var speechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val activity = context as? ComponentActivity
 
+    LaunchedEffect(Unit) {
+        // Migrate the old plaintext API key into encrypted preferences when encryption is available.
+        try {
+            if (secretPrefs !== prefs && secretPrefs.getString("apiKey", null).isNullOrBlank()) {
+                val oldKey = prefs.getString("apiKey", null)
+                if (!oldKey.isNullOrBlank()) {
+                    secretPrefs.edit().putString("apiKey", oldKey).apply()
+                    prefs.edit().remove("apiKey").apply()
+                }
+            }
+        } catch (_: Exception) {
+            status = "Не удалось включить защищённое хранилище. Старые настройки сохранены."
+        }
+    }
     LaunchedEffect(endpoint) { prefs.edit().putString("endpoint", endpoint).apply() }
-    LaunchedEffect(apiKey) { prefs.edit().putString("apiKey", apiKey).apply() }
     LaunchedEffect(model) { prefs.edit().putString("model", model).apply() }
     LaunchedEffect(darkMode) { prefs.edit().putBoolean("darkMode", darkMode).apply() }
+    LaunchedEffect(apiKey) { secretPrefs.edit().putString("apiKey", apiKey).apply() }
+
+    DisposableEffect(context) {
+        tts = TextToSpeech(context) { result ->
+            if (result == TextToSpeech.SUCCESS) tts?.language = Locale.getDefault()
+        }
+        onDispose {
+            speechRecognizer?.destroy()
+            tts?.stop()
+            tts?.shutdown()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startNovaSpeech(context, { speechRecognizer = it }, { voiceListening = it },
+            { recognized -> message = (message + " " + recognized).trim() }, { status = it })
+        else status = "Для голосового ввода нужно разрешение на микрофон."
+    }
+
+    val fileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                status = "Читаю вложение…"
+                try {
+                    attachment = withContext(Dispatchers.IO) { readAttachment(context, uri) }
+                    status = "Файл добавлен: ${attachment?.name}"
+                } catch (e: Exception) {
+                    status = "Не удалось прочитать файл: ${e.message ?: "ошибка"}"
+                }
+            }
+        }
+    }
 
     val chats = remember {
         mutableStateListOf<ChatSession>().apply {
@@ -91,10 +202,6 @@ fun NovaApp() {
             addAll(chats.firstOrNull { it.id == selectedChatId }?.lines.orEmpty())
         }
     }
-    val scope = rememberCoroutineScope()
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
-    val listState = rememberLazyListState()
-    val clipboard = LocalClipboardManager.current
 
     fun saveCurrentChat() {
         val index = chats.indexOfFirst { it.id == selectedChatId }
@@ -109,6 +216,52 @@ fun NovaApp() {
         }
     }
 
+    fun sendCurrent() {
+        val text = message.trim()
+        if (text.isEmpty() && attachment == null) return
+        if (endpoint.isBlank()) {
+            status = "Открой настройки и укажи API endpoint."
+            return
+        }
+        val picked = attachment
+        val prompt = buildString {
+            append(text.ifBlank { "Проанализируй вложение." })
+            if (!picked?.extractedText.isNullOrBlank()) {
+                append("\n\nСодержимое документа «${picked?.name}»:\n")
+                append(picked?.extractedText)
+            }
+        }
+        val shownText = if (picked == null) prompt else "$prompt\n\n📎 ${picked.name}"
+        lines.add(ChatLine("user", shownText, picked?.name))
+        val chatIndex = chats.indexOfFirst { it.id == selectedChatId }
+        if (chatIndex >= 0) {
+            val old = chats[chatIndex]
+            val title = if (old.title == "Новый диалог") prompt.replace('\n', ' ').take(32) else old.title
+            chats[chatIndex] = old.copy(title = title, lines = lines.toList())
+            saveChats(prefs, chats.toList())
+        }
+        message = ""
+        attachment = null
+        busy = true
+        status = "NOVA готовит ответ…"
+        val history = lines.dropLast(1).toList()
+        scope.launch {
+            try {
+                val answer = withContext(Dispatchers.IO) {
+                    askNova(endpoint, apiKey, model, history, prompt, picked, selectedMode)
+                }
+                lines.add(ChatLine("assistant", answer))
+                saveCurrentChat()
+                status = "Ответ получен · $selectedMode"
+                if (speakReplies) tts?.speak(answer.take(3500), TextToSpeech.QUEUE_FLUSH, null, "nova_reply")
+            } catch (e: Exception) {
+                status = "Ошибка: ${e.message ?: "не удалось подключиться"}"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     val bg = if (darkMode) Brush.verticalGradient(
         listOf(Color(0xFF080B18), Color(0xFF10132A), Color(0xFF080B18))
     ) else Brush.verticalGradient(listOf(Color(0xFFF4F2FF), Color(0xFFEAF4FF)))
@@ -116,180 +269,104 @@ fun NovaApp() {
     MaterialTheme(
         colorScheme = if (darkMode) darkColorScheme(
             primary = Violet, secondary = Cyan, background = Space,
-            surface = Panel, onBackground = Color(0xFFF4F2FF),
-            onSurface = Color(0xFFF4F2FF)
+            surface = Panel, onBackground = Color(0xFFF4F2FF), onSurface = Color(0xFFF4F2FF)
         ) else lightColorScheme(
             primary = Color(0xFF6650A4), secondary = Color(0xFF006B80),
             background = Color(0xFFF4F2FF), surface = Color.White
         )
     ) {
-        ModalNavigationDrawer(
-            drawerState = drawerState,
-            drawerContent = {
-                ModalDrawerSheet(
-                    modifier = Modifier.fillMaxHeight().width(300.dp),
-                    drawerContainerColor = if (darkMode) Color(0xFF0D1224) else Color(0xFFF8F6FF)
-                ) {
-                    Spacer(Modifier.height(18.dp))
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 18.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        NovaOrb(48)
-                        Spacer(Modifier.width(12.dp))
+        Scaffold(
+            containerColor = Color.Transparent,
+            topBar = {
+                TopAppBar(
+                    title = {
                         Column {
-                            Text("NOVA AI", fontWeight = FontWeight.Black, fontSize = 20.sp)
-                            Text("COSMIC EDITION", color = Muted, fontSize = 10.sp, letterSpacing = 2.sp)
+                            Text("NOVA AI", fontWeight = FontWeight.Black, letterSpacing = 1.5.sp)
+                            Text("ULTIMATE · $selectedMode", color = Muted, fontSize = 10.sp)
                         }
-                    }
-                    Spacer(Modifier.height(18.dp))
-                    Button(
-                        onClick = {
-                            if (!busy) {
-                                saveCurrentChat()
-                                val fresh = ChatSession(UUID.randomUUID().toString(), "Новый диалог", emptyList())
-                                chats.add(0, fresh)
-                                saveChats(prefs, chats.toList())
-                                selectedChatId = fresh.id
-                                message = ""
-                                status = "Новый диалог"
-                                scope.launch { drawerState.close() }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        enabled = !busy,
-                        colors = ButtonDefaults.buttonColors(containerColor = Violet)
-                    ) { Text("＋  Новый диалог") }
-                    Text(
-                        "ИСТОРИЯ",
-                        modifier = Modifier.padding(start = 20.dp, top = 22.dp, bottom = 8.dp),
-                        color = Muted, fontSize = 11.sp, letterSpacing = 2.sp
-                    )
-                    LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                        items(chats, key = { it.id }) { chat ->
-                            val selected = chat.id == selectedChatId
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 3.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (selected) Violet.copy(alpha = 0.18f) else Color.Transparent)
-                                    .clickable {
-                                        saveCurrentChat()
-                                        selectedChatId = chat.id
-                                        scope.launch { drawerState.close() }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("✦", color = Violet)
-                                Spacer(Modifier.width(10.dp))
-                                Text(chat.title, maxLines = 1, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = Muted.copy(alpha = 0.2f))
-                    NavigationDrawerItem(
-                        label = { Text("Настройки") },
-                        selected = false,
-                        onClick = {
-                            settingsOpen = true
-                            scope.launch { drawerState.close() }
-                        },
-                        modifier = Modifier.padding(10.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text(if (darkMode) "Светлая тема" else "Тёмная тема") },
-                        selected = false,
-                        onClick = { darkMode = !darkMode },
-                        modifier = Modifier.padding(horizontal = 10.dp)
-                    )
-                    Spacer(Modifier.height(12.dp))
-                }
+                    },
+                    actions = {
+                        TextButton(onClick = { settingsOpen = true }) { Text("⚙", color = Violet, fontSize = 20.sp) }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+                )
             }
-        ) {
-            Scaffold(
-                containerColor = Color.Transparent,
-                topBar = {
-                    TopAppBar(
-                        title = {
-                            Column {
-                                Text("NOVA AI", fontWeight = FontWeight.Black, letterSpacing = 1.5.sp)
-                                Text("Your cosmic assistant", color = Muted, fontSize = 10.sp)
-                            }
-                        },
-                        navigationIcon = {
-                            TextButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Text("☰", fontSize = 22.sp, color = Violet)
-                            }
-                        },
-                        actions = {
-                            TextButton(onClick = { settingsOpen = true }) {
-                                Text("⚙", fontSize = 20.sp, color = Violet)
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
-                    )
-                }
-            ) { padding ->
-                Column(
-                    Modifier.fillMaxSize().background(bg).padding(padding).padding(horizontal = 14.dp)
-                ) {
-                    if (lines.isEmpty()) {
-                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                NovaOrb(112)
-                                Spacer(Modifier.height(22.dp))
-                                Text("Привет, я Nova", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-                                Spacer(Modifier.height(7.dp))
-                                Text(
-                                    "Твой интеллект. Твоя вселенная.",
-                                    color = Muted, fontSize = 14.sp
+        ) { padding ->
+            Column(
+                Modifier.fillMaxSize().background(bg).padding(padding).padding(horizontal = 14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Режим:", color = Muted, fontSize = 12.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Box {
+                        OutlinedButton(onClick = { modeMenuOpen = true }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)) {
+                            Text(selectedMode, fontSize = 12.sp)
+                            Text(" ▾", color = Violet)
+                        }
+                        DropdownMenu(expanded = modeMenuOpen, onDismissRequest = { modeMenuOpen = false }) {
+                            novaModes.forEach { item ->
+                                DropdownMenuItem(
+                                    text = { Text(item.first) },
+                                    onClick = { selectedMode = item.first; modeMenuOpen = false }
                                 )
-                                Spacer(Modifier.height(26.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SuggestionChip("Идеи")
-                                    SuggestionChip("Обучение")
-                                    SuggestionChip("Код")
-                                }
                             }
                         }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            state = listState,
-                            contentPadding = PaddingValues(vertical = 12.dp)
-                        ) {
-                            items(lines) { line ->
-                                val isUser = line.role == "user"
-                                Column(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { speakReplies = !speakReplies }) {
+                        Text(if (speakReplies) "🔊 Озвучка" else "🔇 Без озвучки", fontSize = 11.sp)
+                    }
+                }
+
+                if (lines.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            NovaOrb(112)
+                            Spacer(Modifier.height(20.dp))
+                            Text("Привет, я Nova", fontSize = 27.sp, fontWeight = FontWeight.Bold)
+                            Text("Твой интеллект. Твоя вселенная.", color = Muted, fontSize = 14.sp)
+                            Spacer(Modifier.height(22.dp))
+                            Text("Голос · Файлы · Режимы · Анализ", color = Violet, fontSize = 12.sp)
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 12.dp)
+                    ) {
+                        items(lines) { line ->
+                            val isUser = line.role == "user"
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+                            ) {
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(0.94f).padding(vertical = 5.dp),
+                                    shape = RoundedCornerShape(18.dp),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (isUser) Violet.copy(alpha = 0.18f)
+                                        else if (darkMode) Panel else Color.White
+                                    )
                                 ) {
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth(0.92f).padding(vertical = 5.dp),
-                                        shape = RoundedCornerShape(
-                                            topStart = 18.dp, topEnd = 18.dp,
-                                            bottomStart = if (isUser) 18.dp else 5.dp,
-                                            bottomEnd = if (isUser) 5.dp else 18.dp
-                                        ),
-                                        colors = CardDefaults.cardColors(
-                                            containerColor = if (isUser) Violet.copy(alpha = if (darkMode) 0.22f else 0.12f)
-                                            else if (darkMode) Panel else Color.White
+                                    Column(Modifier.padding(14.dp)) {
+                                        Text(
+                                            if (isUser) "ВЫ" else "✦ NOVA",
+                                            color = if (isUser) Cyan else Violet,
+                                            fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp
                                         )
-                                    ) {
-                                        Column(Modifier.padding(14.dp)) {
-                                            Text(
-                                                if (isUser) "ВЫ" else "✦ NOVA",
-                                                color = if (isUser) Cyan else Violet,
-                                                fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp
-                                            )
-                                            Spacer(Modifier.height(6.dp))
-                                            Text(line.text, fontSize = 15.sp, lineHeight = 22.sp)
-                                            if (!isUser) {
-                                                TextButton(
-                                                    onClick = { clipboard.setText(AnnotatedString(line.text)) },
-                                                    contentPadding = PaddingValues(top = 5.dp)
-                                                ) { Text("Копировать", color = Muted, fontSize = 11.sp) }
+                                        Spacer(Modifier.height(6.dp))
+                                        MarkdownContent(line.text)
+                                        if (line.attachmentName != null) {
+                                            Text("📎 ${line.attachmentName}", color = Muted, fontSize = 11.sp)
+                                        }
+                                        if (!isUser) {
+                                            Row {
+                                                TextButton(onClick = { clipboard.setText(AnnotatedString(line.text)) }) {
+                                                    Text("Копировать", color = Muted, fontSize = 11.sp)
+                                                }
+                                                TextButton(onClick = {
+                                                    tts?.speak(line.text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "nova_manual")
+                                                }) { Text("Озвучить", color = Muted, fontSize = 11.sp) }
                                             }
                                         }
                                     }
@@ -297,28 +374,35 @@ fun NovaApp() {
                             }
                         }
                     }
+                }
 
-                    if (busy) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Violet)
-                            Spacer(Modifier.width(10.dp))
-                            Text("Nova формирует ответ…", color = Muted, fontSize = 12.sp)
+                if (busy) {
+                    Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Violet)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Nova формирует ответ…", color = Muted, fontSize = 12.sp)
+                    }
+                }
+                Text(status, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(start = 5.dp, bottom = 6.dp))
+                if (attachment != null) {
+                    Surface(color = Violet.copy(alpha = 0.14f), shape = RoundedCornerShape(12.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("📎 ${attachment?.name}", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                            TextButton(onClick = { attachment = null }) { Text("Убрать") }
                         }
                     }
-                    Text(status, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(start = 5.dp, bottom = 6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = if (darkMode) Color(0xFF151D33) else Color.White,
-                        tonalElevation = 2.dp,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
-                    ) {
-                        Row(
-                            Modifier.padding(start = 14.dp, end = 7.dp, top = 7.dp, bottom = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                }
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = if (darkMode) Color(0xFF151D33) else Color.White,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp, top = 5.dp)
+                ) {
+                    Column(Modifier.padding(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { fileLauncher.launch(arrayOf("image/*", "application/pdf", "text/plain")) }, enabled = !busy) {
+                                Text("＋", color = Violet, fontSize = 25.sp)
+                            }
                             OutlinedTextField(
                                 value = message,
                                 onValueChange = { message = it },
@@ -331,29 +415,22 @@ fun NovaApp() {
                                     unfocusedBorderColor = Color.Transparent
                                 ),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = {
-                                    if (!busy && message.isNotBlank()) {
-                                        sendMessage(
-                                            message, lines, endpoint, apiKey, model,
-                                            { message = it }, { busy = it }, { status = it },
-                                            { saveCurrentChat() }, scope
-                                        )
-                                    }
-                                })
+                                keyboardActions = KeyboardActions(onSend = { if (!busy) sendCurrent() })
                             )
-                            Spacer(Modifier.width(5.dp))
+                            IconButton(onClick = {
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                    startNovaSpeech(context, { speechRecognizer = it }, { voiceListening = it },
+                                        { recognized -> message = (message + " " + recognized).trim() }, { status = it })
+                                } else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }, enabled = !busy) {
+                                Text(if (voiceListening) "◉" else "🎙", color = if (voiceListening) Cyan else Violet)
+                            }
                             Button(
-                                onClick = {
-                                    sendMessage(
-                                        message, lines, endpoint, apiKey, model,
-                                        { message = it }, { busy = it }, { status = it },
-                                        { saveCurrentChat() }, scope
-                                    )
-                                },
-                                enabled = !busy && message.isNotBlank(),
+                                onClick = { sendCurrent() },
+                                enabled = !busy && (message.isNotBlank() || attachment != null),
                                 shape = CircleShape,
                                 contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(46.dp),
+                                modifier = Modifier.size(44.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Violet)
                             ) { Text("↑", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
                         }
@@ -366,7 +443,7 @@ fun NovaApp() {
     if (settingsOpen) {
         AlertDialog(
             onDismissRequest = { settingsOpen = false },
-            title = { Text("Настройки Nova") },
+            title = { Text("Настройки NOVA") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("API endpoint", color = Muted, fontSize = 12.sp)
@@ -374,14 +451,8 @@ fun NovaApp() {
                     Text("Модель", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(model, { model = it }, singleLine = true)
                     Text("API key", color = Muted, fontSize = 12.sp)
-                    OutlinedTextField(
-                        apiKey, { apiKey = it }, singleLine = true,
-                        visualTransformation = PasswordVisualTransformation()
-                    )
-                    Text(
-                        "Ключ хранится в приватных настройках приложения. В этой версии он ещё не зашифрован.",
-                        color = Muted, fontSize = 11.sp
-                    )
+                    OutlinedTextField(apiKey, { apiKey = it }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+                    Text("Ключ хранится в зашифрованном хранилище Android, если оно доступно на устройстве.", color = Muted, fontSize = 11.sp)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Тёмная тема", modifier = Modifier.weight(1f))
                         Switch(checked = darkMode, onCheckedChange = { darkMode = it })
@@ -393,42 +464,56 @@ fun NovaApp() {
             }
         )
     }
-
-    if (renameOpen) {
-        AlertDialog(
-            onDismissRequest = { renameOpen = false },
-            title = { Text("Переименовать диалог") },
-            text = {
-                OutlinedTextField(renameValue, { renameValue = it }, singleLine = true)
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val index = chats.indexOfFirst { it.id == selectedChatId }
-                    if (index >= 0 && renameValue.isNotBlank()) {
-                        chats[index] = chats[index].copy(title = renameValue.trim())
-                        saveChats(prefs, chats.toList())
-                    }
-                    renameOpen = false
-                }) { Text("Сохранить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameOpen = false }) { Text("Отмена") }
-            }
-        )
-    }
 }
 
+@Composable
+private fun MarkdownContent(raw: String) {
+    val parts = raw.split("```")
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        parts.forEachIndexed { index, part ->
+            if (part.isBlank()) return@forEachIndexed
+            if (index % 2 == 1) {
+                val code = part.substringAfter('\n', part)
+                Surface(color = Color(0xFF080B18), shape = RoundedCornerShape(10.dp)) {
+                    Text(
+                        code.trimEnd(),
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        color = Color(0xFFB8E6FF),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                }
+            } else {
+                part.lines().forEach { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        val display = when {
+                            trimmed.startsWith("### ") -> trimmed.removePrefix("### ")
+                            trimmed.startsWith("## ") -> trimmed.removePrefix("## ")
+                            trimmed.startsWith("# ") -> trimmed.removePrefix("# ")
+                            trimmed.startsWith("- ") -> "• " + trimmed.removePrefix("- ")
+                            else -> trimmed
+                        }
+                        Text(
+                            display.replace("**", "").replace("`", ""),
+                            fontSize = if (trimmed.startsWith("#")) 16.sp else 14.sp,
+                            fontWeight = if (trimmed.startsWith("#") || trimmed.startsWith("**")) FontWeight.SemiBold else FontWeight.Normal,
+                            lineHeight = 21.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun NovaOrb(size: Int) {
     Box(
-        Modifier.size(size.dp)
-            .clip(CircleShape)
-            .background(
-                Brush.radialGradient(
-                    listOf(Color(0xFFB8A0FF), Color(0xFF7652E8), Color(0xFF252B68))
-                )
-            ),
+        Modifier.size(size.dp).clip(CircleShape).background(
+            Brush.radialGradient(listOf(Color(0xFFB8A0FF), Color(0xFF7652E8), Color(0xFF252B68)))
+        ),
         contentAlignment = Alignment.Center
     ) {
         Box(
@@ -438,58 +523,88 @@ private fun NovaOrb(size: Int) {
     }
 }
 
-@Composable
-private fun SuggestionChip(label: String) {
-    Surface(
-        color = Violet.copy(alpha = 0.12f),
-        shape = RoundedCornerShape(50),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Violet.copy(alpha = 0.35f))
-    ) {
-        Text(label, Modifier.padding(horizontal = 13.dp, vertical = 8.dp), color = Violet, fontSize = 12.sp)
+private fun startNovaSpeech(
+    context: Context,
+    setRecognizer: (SpeechRecognizer) -> Unit,
+    setListening: (Boolean) -> Unit,
+    onText: (String) -> Unit,
+    onStatus: (String) -> Unit
+) {
+    if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        onStatus("На устройстве недоступно распознавание речи.")
+        return
+    }
+    try {
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+        setRecognizer(recognizer)
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { setListening(true); onStatus("Слушаю…") }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { setListening(false); onStatus("Обрабатываю речь…") }
+            override fun onError(error: Int) {
+                setListening(false)
+                onStatus("Не удалось распознать речь (код $error). Попробуй ещё раз.")
+                recognizer.destroy()
+            }
+            override fun onResults(results: Bundle?) {
+                setListening(false)
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (!spoken.isNullOrBlank()) onText(spoken) else onStatus("Речь не распознана.")
+                recognizer.destroy()
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        recognizer.startListening(intent)
+    } catch (e: Exception) {
+        setListening(false)
+        onStatus("Ошибка запуска микрофона: ${e.message}")
     }
 }
 
-private fun sendMessage(
-    raw: String,
-    lines: MutableList<ChatLine>,
-    endpoint: String,
-    apiKey: String,
-    model: String,
-    setMessage: (String) -> Unit,
-    setBusy: (Boolean) -> Unit,
-    setStatus: (String) -> Unit,
-    save: () -> Unit,
-    scope: kotlinx.coroutines.CoroutineScope
-) {
-    val prompt = raw.trim()
-    if (prompt.isEmpty()) return
-    if (endpoint.isBlank()) {
-        setStatus("Открой настройки и укажи API endpoint.")
-        return
-    }
-    if (model.isBlank()) {
-        setStatus("Укажи название модели в настройках.")
-        return
-    }
-    lines.add(ChatLine("user", prompt))
-    save()
-    setMessage("")
-    setBusy(true)
-    setStatus("Отправка запроса…")
-    scope.launch {
-        try {
-            val snapshot = lines.toList()
-            val answer = withContext(Dispatchers.IO) {
-                askNova(endpoint, apiKey, model, snapshot)
-            }
-            lines.add(ChatLine("assistant", answer))
-            save()
-            setStatus("Ответ получен")
-        } catch (e: Exception) {
-            setStatus("Ошибка: ${e.message ?: "не удалось подключиться"}")
-        } finally {
-            setBusy(false)
+private fun readAttachment(context: Context, uri: Uri): PickedAttachment {
+    val name = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+        if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
+    } ?: "attachment"
+    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            total += count
+            require(total <= 8 * 1024 * 1024) { "Файл больше 8 МБ" }
+            output.write(buffer, 0, count)
         }
+        output.toByteArray()
+    } ?: error("Не удалось открыть файл")
+    return when {
+        mime.startsWith("image/") -> {
+            require(bytes.size <= 5 * 1024 * 1024) { "Изображение больше 5 МБ" }
+            PickedAttachment(name, mime, imageBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP))
+        }
+        mime == "application/pdf" || name.endsWith(".pdf", true) -> {
+            PDFBoxResourceLoader.init(context)
+            val text = PDDocument.load(bytes).use { document ->
+                PDFTextStripper().getText(document).take(45000)
+            }
+            require(text.isNotBlank()) { "В PDF не найден текст. Возможно, это скан без текстового слоя." }
+            PickedAttachment(name, mime, extractedText = text)
+        }
+        mime.startsWith("text/") || name.endsWith(".txt", true) || name.endsWith(".md", true) || name.endsWith(".csv", true) -> {
+            PickedAttachment(name, mime, extractedText = bytes.toString(Charsets.UTF_8).take(45000))
+        }
+        else -> error("Поддерживаются изображения, PDF и текстовые файлы")
     }
 }
 
@@ -497,38 +612,43 @@ private fun askNova(
     endpoint: String,
     key: String,
     model: String,
-    history: List<ChatLine>
+    history: List<ChatLine>,
+    currentPrompt: String,
+    attachment: PickedAttachment?,
+    mode: String
 ): String {
-    val url = URL(endpoint)
-    val conn = (url.openConnection() as HttpURLConnection).apply {
+    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
-        connectTimeout = 20000
-        readTimeout = 60000
+        connectTimeout = 25000
+        readTimeout = 90000
         doOutput = true
         setRequestProperty("Content-Type", "application/json")
         if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
     }
     try {
         val messages = JSONArray()
+        val instruction = novaModes.firstOrNull { it.first == mode }?.second ?: novaModes.first().second
+        messages.put(JSONObject().put("role", "system").put("content", instruction))
         history.forEach { line ->
-            messages.put(JSONObject().apply {
-                put("role", line.role)
-                put("content", line.text)
-            })
+            messages.put(JSONObject().put("role", line.role).put("content", line.text))
         }
-        val body = JSONObject().apply {
-            put("model", model)
-            put("messages", messages)
-        }.toString()
+        val userContent: Any = if (attachment?.imageBase64 != null) {
+            JSONArray().apply {
+                put(JSONObject().put("type", "text").put("text", currentPrompt))
+                put(JSONObject().put("type", "image_url").put(
+                    "image_url",
+                    JSONObject().put("url", "data:${attachment.mime};base64,${attachment.imageBase64}")
+                ))
+            }
+        } else currentPrompt
+        messages.put(JSONObject().put("role", "user").put("content", userContent))
+        val body = JSONObject().put("model", model).put("messages", messages).toString()
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        if (code !in 200..299) {
-            throw IllegalStateException("HTTP $code: ${response.take(700)}")
-        }
-        val root = JSONObject(response)
-        return root.getJSONArray("choices").getJSONObject(0)
+        if (code !in 200..299) throw IllegalStateException("HTTP $code: ${response.take(600)}")
+        return JSONObject(response).getJSONArray("choices").getJSONObject(0)
             .getJSONObject("message").getString("content")
     } finally {
         conn.disconnect()
@@ -543,7 +663,11 @@ private fun loadChats(prefs: android.content.SharedPreferences): List<ChatSessio
             val messages = chat.getJSONArray("lines")
             val lines = (0 until messages.length()).map { j ->
                 val item = messages.getJSONObject(j)
-                ChatLine(item.getString("role"), item.getString("text"))
+                ChatLine(
+                    item.getString("role"),
+                    item.getString("text"),
+                    if (item.has("attachmentName")) item.optString("attachmentName").takeIf { it.isNotBlank() } else null
+                )
             }
             ChatSession(chat.getString("id"), chat.getString("title"), lines)
         }
@@ -552,24 +676,16 @@ private fun loadChats(prefs: android.content.SharedPreferences): List<ChatSessio
     }
 }
 
-private fun saveChats(
-    prefs: android.content.SharedPreferences,
-    chats: List<ChatSession>
-) {
+private fun saveChats(prefs: android.content.SharedPreferences, chats: List<ChatSession>) {
     val array = JSONArray()
     chats.forEach { chat ->
         val messages = JSONArray()
         chat.lines.forEach { line ->
-            messages.put(JSONObject().apply {
-                put("role", line.role)
-                put("text", line.text)
-            })
+            val item = JSONObject().put("role", line.role).put("text", line.text)
+            if (!line.attachmentName.isNullOrBlank()) item.put("attachmentName", line.attachmentName)
+            messages.put(item)
         }
-        array.put(JSONObject().apply {
-            put("id", chat.id)
-            put("title", chat.title)
-            put("lines", messages)
-        })
+        array.put(JSONObject().put("id", chat.id).put("title", chat.title).put("lines", messages))
     }
     prefs.edit().putString("chats", array.toString()).apply()
 }
