@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      NOVA_KEYSTORE_PATH: ${{ runner.temp }}/nova-upload.p12
+      NOVA_KEYSTORE_PATH: nova-upload.p12
       NOVA_KEYSTORE_PASSWORD: ${{ secrets.NOVA_KEYSTORE_PASSWORD }}
       NOVA_KEY_PASSWORD: ${{ secrets.NOVA_KEY_PASSWORD }}
       NOVA_KEY_ALIAS: ${{ secrets.NOVA_KEY_ALIAS }}
