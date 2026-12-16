@@ -18,8 +18,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 
 data class ChatLine(val role: String, val text: String)
+data class ChatSession(val id: String, val title: String, val lines: List<ChatLine>)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,7 +39,7 @@ val prefs = remember {
 }
     var endpoint by remember {
     mutableStateOf(
-        prefs.getString("endpoint", "https://api.openai.com/v1/chat/completions") ?: ""
+        prefs.getString("endpoint", "") ?: ""
     )
 }
 var apiKey by remember {
@@ -60,13 +62,74 @@ LaunchedEffect(model) {
 }
    var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Онлайн: укажи совместимый API и ключ. Офлайн-движок пока не встроен.") }
-    val lines = remember { mutableStateListOf<ChatLine>() }
+    val chats = remember {
+        mutableStateListOf<ChatSession>().apply {
+            addAll(loadChats(prefs))
+            if (isEmpty()) add(ChatSession(UUID.randomUUID().toString(), "Новый чат", emptyList()))
+        }
+    }
+    var selectedChatId by remember { mutableStateOf(chats.first().id) }
+    val lines = remember(selectedChatId) {
+        mutableStateListOf<ChatLine>().apply {
+            addAll(chats.firstOrNull { it.id == selectedChatId }?.lines.orEmpty())
+        }
+    }
+    fun saveCurrentChat() {
+        val index = chats.indexOfFirst { it.id == selectedChatId }
+        if (index >= 0) {
+            val old = chats[index]
+            val first = lines.firstOrNull { it.role == "user" }?.text
+            val title = if (old.title == "Новый чат" && first != null) first.take(32) else old.title
+            chats[index] = ChatSession(old.id, title, lines.toList())
+            saveChats(prefs, chats.toList())
+        }
+    }
     val scope = rememberCoroutineScope()
 
     MaterialTheme {
-        Scaffold(topBar = { TopAppBar(title = { Text("Nova AI") }) }) { pad ->
+        Scaffold(topBar = {
+            TopAppBar(
+                title = { Text("Nova AI") },
+                actions = {
+                    TextButton(onClick = {
+                        if (!busy) {
+                            saveCurrentChat()
+                            val chat = ChatSession(UUID.randomUUID().toString(), "Новый чат", emptyList())
+                            chats.add(chat)
+                            saveChats(prefs, chats.toList())
+                            selectedChatId = chat.id
+                            message = ""
+                        }
+                    }, enabled = !busy) {
+                        Text("Новый чат")
+                    }
+                }
+            )
+        }) { pad ->
             Column(Modifier.fillMaxSize().padding(pad).padding(16.dp)) {
                 Text("Твой персональный AI-помощник")
+                var chatMenuExpanded by remember { mutableStateOf(false) }
+
+                Box {
+                    TextButton(onClick = { chatMenuExpanded = true }) {
+                        Text("Чаты: " + (chats.firstOrNull { it.id == selectedChatId }?.title ?: "Новый чат"))
+                    }
+                    DropdownMenu(
+                        expanded = chatMenuExpanded,
+                        onDismissRequest = { chatMenuExpanded = false }
+                    ) {
+                        chats.forEach { chat ->
+                            DropdownMenuItem(
+                                text = { Text(chat.title) },
+                                onClick = {
+                                    saveCurrentChat()
+                                    selectedChatId = chat.id
+                                    chatMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(endpoint, { endpoint = it }, label = { Text("API endpoint") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(model, { model = it }, label = { Text("Модель") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
@@ -90,11 +153,15 @@ LaunchedEffect(model) {
                     onClick = {
                         val prompt = message.trim()
                         if (prompt.isNotEmpty() && !busy) {
-                            lines.add(ChatLine("user", prompt)); message = ""; busy = true
+                            lines.add(ChatLine("user", prompt))
+                            saveCurrentChat()
+                            message = ""; busy = true
                             scope.launch {
                                 try {
                                     val answer = withContext(Dispatchers.IO) { askNova(endpoint, apiKey, model, lines.toList()) }
-                                    lines.add(ChatLine("assistant", answer)); status = "Ответ получен"
+                                    lines.add(ChatLine("assistant", answer))
+                                    saveCurrentChat()
+                                    status = "Ответ получен"
                                 } catch (e: Exception) {
                                     status = "Ошибка: ${e.message ?: "не удалось подключиться"}"
                                 } finally { busy = false }
@@ -146,4 +213,47 @@ private fun askNova(
 
     return JSONObject(response).getJSONArray("choices").getJSONObject(0)
         .getJSONObject("message").getString("content")
+}
+
+private fun loadChats(prefs: android.content.SharedPreferences): List<ChatSession> {
+    return try {
+        val array = JSONArray(prefs.getString("chats", "[]"))
+        (0 until array.length()).map { i ->
+            val chat = array.getJSONObject(i)
+            val messages = chat.getJSONArray("lines")
+            val lines = (0 until messages.length()).map { j ->
+                val item = messages.getJSONObject(j)
+                ChatLine(item.getString("role"), item.getString("text"))
+            }
+            ChatSession(
+                chat.getString("id"),
+                chat.getString("title"),
+                lines
+            )
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveChats(
+    prefs: android.content.SharedPreferences,
+    chats: List<ChatSession>
+) {
+    val array = JSONArray()
+    chats.forEach { chat ->
+        val messages = JSONArray()
+        chat.lines.forEach { line ->
+            messages.put(JSONObject().apply {
+                put("role", line.role)
+                put("text", line.text)
+            })
+        }
+        array.put(JSONObject().apply {
+            put("id", chat.id)
+            put("title", chat.title)
+            put("lines", messages)
+        })
+    }
+    prefs.edit().putString("chats", array.toString()).apply()
 }
