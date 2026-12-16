@@ -201,7 +201,6 @@ LaunchedEffect(model) {
                         )
                         }
                     }
-                }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(endpoint, { endpoint = it }, label = { Text("API endpoint") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(model, { model = it }, label = { Text("Модель") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
