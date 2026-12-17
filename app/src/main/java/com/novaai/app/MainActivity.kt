@@ -132,8 +132,31 @@ fun NovaApp() {
     var darkMode by remember { mutableStateOf(prefs.getBoolean("darkMode", true)) }
     var message by remember { mutableStateOf("") }
     var pythonLabOpen by remember { mutableStateOf(false) }
+    val defaultPythonCode = prefs.getString("pythonCode", "print(\"Привет из NOVA!\")") ?: ""
+    var pythonProjects by remember {
+        mutableStateOf(
+            runCatching {
+                val stored = JSONObject(prefs.getString("pythonProjects", "{}") ?: "{}")
+                val loaded = linkedMapOf<String, String>()
+                val iterator = stored.keys()
+                while (iterator.hasNext()) {
+                    val name = iterator.next()
+                    loaded[name] = stored.optString(name, "")
+                }
+                loaded.takeIf { it.isNotEmpty() } ?: mapOf("Мой проект" to defaultPythonCode)
+            }.getOrDefault(mapOf("Мой проект" to defaultPythonCode))
+        )
+    }
+    var selectedPythonProject by remember {
+        mutableStateOf(
+            prefs.getString("selectedPythonProject", null)
+                .takeIf { it != null && pythonProjects.containsKey(it) }
+                ?: pythonProjects.keys.first()
+        )
+    }
+    var pythonProjectMenuOpen by remember { mutableStateOf(false) }
     var pythonCode by remember {
-        mutableStateOf(prefs.getString("pythonCode", "print(\"Привет из NOVA!\")") ?: "")
+        mutableStateOf(pythonProjects[selectedPythonProject] ?: defaultPythonCode)
     }
     var pythonInput by remember { mutableStateOf("") }
     var pythonOutput by remember { mutableStateOf("Здесь появится результат выполнения.") }
@@ -185,8 +208,17 @@ fun NovaApp() {
     LaunchedEffect(novaCloudToken) {
         secretPrefs.edit().putString("novaCloudToken", novaCloudToken).apply()
     }
-    LaunchedEffect(pythonCode) {
-        prefs.edit().putString("pythonCode", pythonCode).apply()
+    LaunchedEffect(pythonCode, selectedPythonProject) {
+        pythonProjects = pythonProjects + (selectedPythonProject to pythonCode)
+        prefs.edit()
+            .putString("pythonCode", pythonCode)
+            .putString("selectedPythonProject", selectedPythonProject)
+            .apply()
+    }
+    LaunchedEffect(pythonProjects) {
+        val saved = JSONObject()
+        pythonProjects.forEach { (name, code) -> saved.put(name, code) }
+        prefs.edit().putString("pythonProjects", saved.toString()).apply()
     }
     LaunchedEffect(localMemory) {
         try {
@@ -718,6 +750,60 @@ fun NovaApp() {
                         "Python 3.14 · облачное выполнение",
                         color = Cyan,
                         fontSize = 12.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            OutlinedButton(
+                                onClick = { pythonProjectMenuOpen = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(selectedPythonProject, maxLines = 1)
+                                Text(" ▼")
+                            }
+                            DropdownMenu(
+                                expanded = pythonProjectMenuOpen,
+                                onDismissRequest = { pythonProjectMenuOpen = false }
+                            ) {
+                                pythonProjects.keys.forEach { projectName ->
+                                    DropdownMenuItem(
+                                        text = { Text(projectName) },
+                                        onClick = {
+                                            pythonProjects = pythonProjects +
+                                                (selectedPythonProject to pythonCode)
+                                            selectedPythonProject = projectName
+                                            pythonCode = pythonProjects[projectName] ?: ""
+                                            pythonProjectMenuOpen = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                pythonProjects = pythonProjects +
+                                    (selectedPythonProject to pythonCode)
+                                var number = 1
+                                var newName = "Проект $number"
+                                while (pythonProjects.containsKey(newName)) {
+                                    number++
+                                    newName = "Проект $number"
+                                }
+                                pythonProjects = pythonProjects + (newName to "")
+                                selectedPythonProject = newName
+                                pythonCode = ""
+                            }
+                        ) {
+                            Text("+ Новый")
+                        }
+                    }
+                    Text(
+                        "Проекты сохраняются автоматически на телефоне.",
+                        color = Color.Gray,
+                        fontSize = 11.sp
                     )
                     OutlinedTextField(
                         value = pythonCode,
