@@ -855,104 +855,153 @@ private fun askNova(
     localMemory: String,
     onUpdate: (String) -> Unit
 ): String {
-    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        connectTimeout = 25000
-        readTimeout = 90000
-        doOutput = true
-        setRequestProperty("Content-Type", "application/json")
-        if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
+    val messages = JSONArray()
+    val instruction = novaModes.firstOrNull { it.first == mode }?.second
+        ?: novaModes.first().second
+
+    val fullInstruction = buildString {
+        append(instruction)
+        if (localMemory.isNotBlank()) {
+            append("\n\nДополнительная локальная память пользователя. Используй её как справочный контекст:\n")
+            append(localMemory.take(6000))
+        }
     }
-    try {
-        val messages = JSONArray()
-        val instruction = novaModes.firstOrNull { it.first == mode }?.second ?: novaModes.first().second
-        val fullInstruction = buildString {
-            append(instruction)
-            if (localMemory.isNotBlank()) {
-                append("\n\nДополнительная локальная память пользователя. "
-                    + "Используй её как справочный контекст:\n")
-                append(localMemory.take(6000))
-            }
-        }
-        messages.put(JSONObject().put("role", "system").put("content", fullInstruction))
-        history.forEach { line ->
-            messages.put(JSONObject().put("role", line.role).put("content", line.text))
-        }
-        val userContent: Any = if (attachment?.imageBase64 != null) {
-            JSONArray().apply {
-                put(JSONObject().put("type", "text").put("text", currentPrompt))
-                put(JSONObject().put("type", "image_url").put(
-                    "image_url",
-                    JSONObject().put("url", "data:${attachment.mime};base64,${attachment.imageBase64}")
-                ))
-            }
-        } else currentPrompt
-        messages.put(JSONObject().put("role", "user").put("content", userContent))
-        val body = JSONObject()
-            .put("model", if (attachment?.imageBase64 != null) "@cf/qwen/qwen3.8-27b" else model)
-            .put("messages", messages)
-            .put("stream", true)
-            .toString()
 
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+    messages.put(JSONObject().put("role", "system").put("content", fullInstruction))
 
-        val answer = StringBuilder()
+    history.forEach { line ->
+        messages.put(JSONObject().put("role", line.role).put("content", line.text))
+    }
+
+    val userContent: Any = if (attachment?.imageBase64 != null) {
+        JSONArray().apply {
+            put(JSONObject().put("type", "text").put("text", currentPrompt))
+            put(JSONObject().put("type", "image_url").put(
+                "image_url",
+                JSONObject().put(
+                    "url",
+                    "data:${attachment.mime};base64,${attachment.imageBase64}"
+                )
+            ))
+        }
+    } else currentPrompt
+
+    messages.put(JSONObject().put("role", "user").put("content", userContent))
+
+    val body = JSONObject()
+        .put(
+            "model",
+            if (attachment?.imageBase64 != null)
+                "@cf/qwen/qwen3.8-27b"
+            else model
+        )
+        .put("messages", messages)
+        .put("stream", true)
+        .toString()
+
+    for (attempt in 0..1) {
         var receivedChunks = false
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 30000
+            readTimeout = 180000
+            doOutput = true
+            doInput = true
+            useCaches = false
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Accept", "text/event-stream")
+            if (key.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $key")
+            }
+        }
 
-        val rawResponse = stream?.bufferedReader()?.use { reader ->
-            val raw = StringBuilder()
-            reader.forEachLine { line ->
-                raw.append(line).append('\n')
-                val trimmed = line.trim()
-                if (trimmed.startsWith("data:")) {
-                    val data = trimmed.removePrefix("data:").trim()
-                    if (data.isNotEmpty() && data != "[DONE]") {
-                        try {
-                            val delta = JSONObject(data)
-                                .optJSONArray("choices")
-                                ?.optJSONObject(0)
-                                ?.optJSONObject("delta")
-                            val content = delta?.opt("content")
-                            if (content is String && content.isNotEmpty()) {
-                                answer.append(content)
-                                receivedChunks = true
-                                onUpdate(answer.toString())
+        try {
+            conn.outputStream.use {
+                it.write(body.toByteArray(Charsets.UTF_8))
+                it.flush()
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val answer = StringBuilder()
+
+            val rawResponse = stream?.bufferedReader()?.use { reader ->
+                val raw = StringBuilder()
+
+                reader.forEachLine { line ->
+                    raw.append(line).append('\n')
+                    val trimmed = line.trim()
+
+                    if (trimmed.startsWith("data:")) {
+                        val data = trimmed.removePrefix("data:").trim()
+
+                        if (data.isNotEmpty() && data != "[DONE]") {
+                            try {
+                                val delta = JSONObject(data)
+                                    .optJSONArray("choices")
+                                    ?.optJSONObject(0)
+                                    ?.optJSONObject("delta")
+
+                                val content = delta?.opt("content")
+                                if (content is String && content.isNotEmpty()) {
+                                    answer.append(content)
+                                    receivedChunks = true
+                                    onUpdate(answer.toString())
+                                }
+                            } catch (_: Exception) {
+                                // Пропускаем служебные SSE-строки.
                             }
-                        } catch (_: Exception) {
-                            // Игнорируем служебные и неполные SSE-строки.
                         }
                     }
                 }
+
+                raw.toString()
+            }.orEmpty()
+
+            if (code !in 200..299) {
+                throw IllegalStateException("HTTP $code: ${rawResponse.take(600)}")
             }
-            raw.toString()
-        }.orEmpty()
 
-        if (code !in 200..299) {
-            throw IllegalStateException("HTTP $code: ${rawResponse.take(600)}")
-        }
+            if (receivedChunks) return answer.toString()
 
-        if (receivedChunks) return answer.toString()
+            val fallbackAnswer = try {
+                JSONObject(rawResponse)
+                    .getJSONArray("choices")
+                    .getJSONObject(0)
+                    .getJSONObject("message")
+                    .getString("content")
+            } catch (_: Exception) {
+                throw IllegalStateException(
+                    "Сервер не вернул распознанный ответ."
+                )
+            }
 
-        // Совместимость с серверами, вернувшими обычный JSON вместо SSE.
-        val fallbackAnswer = try {
-            JSONObject(rawResponse)
-                .getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-        } catch (_: Exception) {
+            onUpdate(fallbackAnswer)
+            return fallbackAnswer
+
+        } catch (e: java.io.IOException) {
+            if (receivedChunks) {
+                throw IllegalStateException(
+                    "Соединение оборвалось во время ответа. Попробуй отправить сообщение ещё раз.",
+                    e
+                )
+            }
+
+            if (attempt == 0) {
+                Thread.sleep(700)
+                continue
+            }
+
             throw IllegalStateException(
-                "Сервер не вернул распознанный потоковый или обычный ответ."
+                "Не удалось получить ответ от сервера после повторной попытки: ${e.message}",
+                e
             )
+        } finally {
+            conn.disconnect()
         }
-
-        onUpdate(fallbackAnswer)
-        return fallbackAnswer
-    } finally {
-        conn.disconnect()
     }
+
+    throw IllegalStateException("Не удалось получить ответ от NOVA.")
 }
 
 private fun loadChats(prefs: android.content.SharedPreferences): List<ChatSession> {
