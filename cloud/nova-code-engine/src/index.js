@@ -72,7 +72,7 @@ export default {
 
     try {
       const response = await fetch(
-        "https://api.onlinecompiler.io/api/run-code-sync/",
+        "https://" + "api.onlinecompiler.io" + "/api/run-code-sync/",
         {
           method: "POST",
           headers: {

@@ -131,6 +131,16 @@ fun NovaApp() {
     }
     var darkMode by remember { mutableStateOf(prefs.getBoolean("darkMode", true)) }
     var message by remember { mutableStateOf("") }
+    var pythonLabOpen by remember { mutableStateOf(false) }
+    var pythonCode by remember {
+        mutableStateOf(prefs.getString("pythonCode", "print(\"Привет из NOVA!\")") ?: "")
+    }
+    var pythonInput by remember { mutableStateOf("") }
+    var pythonOutput by remember { mutableStateOf("Здесь появится результат выполнения.") }
+    var pythonRunning by remember { mutableStateOf(false) }
+    var novaCloudToken by remember {
+        mutableStateOf(secretPrefs.getString("novaCloudToken", "") ?: "")
+    }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("NOVA готова. Выбери режим и начни диалог.") }
     var settingsOpen by remember { mutableStateOf(false) }
@@ -172,6 +182,12 @@ fun NovaApp() {
     LaunchedEffect(model) { prefs.edit().putString("model", model).apply() }
     LaunchedEffect(darkMode) { prefs.edit().putBoolean("darkMode", darkMode).apply() }
     LaunchedEffect(apiKey) { secretPrefs.edit().putString("apiKey", apiKey).apply() }
+    LaunchedEffect(novaCloudToken) {
+        secretPrefs.edit().putString("novaCloudToken", novaCloudToken).apply()
+    }
+    LaunchedEffect(pythonCode) {
+        prefs.edit().putString("pythonCode", pythonCode).apply()
+    }
     LaunchedEffect(localMemory) {
         try {
             secretPrefs.edit().putString("localMemory", localMemory).apply()
@@ -440,6 +456,9 @@ fun NovaApp() {
                                 )
                             }
                         }
+                        TextButton(onClick = { pythonLabOpen = true }) {
+                            Text("Python", color = Cyan)
+                        }
                         TextButton(onClick = { settingsOpen = true }) {
                             Text("⚙", color = Violet, fontSize = 20.sp)
                         }
@@ -643,6 +662,20 @@ fun NovaApp() {
                     }
                     Text("ID модели (можно изменить вручную)", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(model, { model = it }, singleLine = true)
+                    Text("Токен NOVA Cloud Engine", color = Muted, fontSize = 12.sp)
+                    OutlinedTextField(
+                        value = novaCloudToken,
+                        onValueChange = { novaCloudToken = it.trim() },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        placeholder = { Text("Вставь NOVA_APP_TOKEN") }
+                    )
+                    Text(
+                        "Токен хранится отдельно от ключа модели.",
+                        color = Muted,
+                        fontSize = 11.sp
+                    )
                     Text("API key", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(apiKey, { apiKey = it }, singleLine = true, visualTransformation = PasswordVisualTransformation())
                     Text("Ключ хранится в зашифрованном хранилище Android, если оно доступно на устройстве.", color = Muted, fontSize = 11.sp)
@@ -674,6 +707,134 @@ fun NovaApp() {
             }
         )
     }
+
+    if (pythonLabOpen) {
+        AlertDialog(
+            onDismissRequest = { if (!pythonRunning) pythonLabOpen = false },
+            title = { Text("NOVA Python Lab") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    Text(
+                        "Python 3.14 · облачное выполнение",
+                        color = Cyan,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = pythonCode,
+                        onValueChange = { pythonCode = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Код Python") },
+                        minLines = 7,
+                        maxLines = 12,
+                        textStyle = androidx.compose.ui.text.TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp
+                        )
+                    )
+                    OutlinedTextField(
+                        value = pythonInput,
+                        onValueChange = { pythonInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Ввод для input()") },
+                        minLines = 2,
+                        maxLines = 4
+                    )
+                    Button(
+                        onClick = {
+                            when {
+                                novaCloudToken.isBlank() ->
+                                    pythonOutput = "Добавь NOVA_APP_TOKEN в настройках."
+
+                                pythonCode.isBlank() ->
+                                    pythonOutput = "Введи Python-код."
+
+                                else -> {
+                                    pythonRunning = true
+                                    pythonOutput = "Выполняю код в облаке…"
+                                    scope.launch {
+                                        try {
+                                            pythonOutput = withContext(Dispatchers.IO) {
+                                                runNovaPython(
+                                                    novaCloudToken,
+                                                    pythonCode,
+                                                    pythonInput
+                                                )
+                                            }
+                                        } catch (e: Exception) {
+                                            pythonOutput =
+                                                "Ошибка: ${e.message ?: "не удалось выполнить код"}"
+                                        } finally {
+                                            pythonRunning = false
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !pythonRunning,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (pythonRunning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Выполняю…")
+                        } else {
+                            Text("▶ Запустить Python")
+                        }
+                    }
+                    Text("Результат", fontWeight = FontWeight.Bold, color = Violet)
+                    Surface(
+                        color = Color(0xFF080B18),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            pythonOutput,
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                            color = Color(0xFFB8E6FF),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Row {
+                        TextButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(pythonCode))
+                            }
+                        ) {
+                            Text("Копировать код")
+                        }
+                        TextButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(pythonOutput))
+                            }
+                        ) {
+                            Text("Копировать результат")
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            message =
+                                "Проанализируй результат выполнения Python:\n\n$pythonOutput"
+                            pythonLabOpen = false
+                        }
+                    ) {
+                        Text("Передать результат в чат NOVA")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { pythonLabOpen = false },
+                    enabled = !pythonRunning
+                ) {
+                    Text("Закрыть")
+                }
+            }
+        )
+    }
+
 }
 
 @Composable
@@ -1002,6 +1163,79 @@ private fun askNova(
     }
 
     throw IllegalStateException("Не удалось получить ответ от NOVA.")
+}
+
+
+private fun runNovaPython(token: String, code: String, input: String): String {
+    val connection = (URL(
+        "https://" + "nova-code-engine.albertfa68.workers.dev"
+    ).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 20000
+        readTimeout = 60000
+        doOutput = true
+        doInput = true
+        useCaches = false
+        setRequestProperty("Content-Type", "application/json")
+        setRequestProperty("Accept", "application/json")
+        setRequestProperty("X-NOVA-Token", token)
+    }
+
+    try {
+        val body = JSONObject()
+            .put("compiler", "python-3.14")
+            .put("code", code)
+            .put("input", input)
+            .toString()
+
+        connection.outputStream.use {
+            it.write(body.toByteArray(Charsets.UTF_8))
+        }
+
+        val statusCode = connection.responseCode
+        val stream = if (statusCode in 200..299) {
+            connection.inputStream
+        } else {
+            connection.errorStream
+        }
+
+        val response = stream?.bufferedReader()?.use { it.readText() }
+            ?: "Пустой ответ сервера"
+
+        if (statusCode !in 200..299) {
+            throw IllegalStateException(
+                "HTTP $statusCode: ${response.take(1500)}"
+            )
+        }
+
+        return try {
+            val json = JSONObject(response)
+            val keys = listOf("stdout", "output", "result")
+            val output = keys.firstNotNullOfOrNull { key ->
+                json.optString(key).takeIf {
+                    it.isNotBlank() && it != "null"
+                }
+            }
+            val error = json.optString("stderr")
+
+            if (output != null || error.isNotBlank()) {
+                buildString {
+                    if (!output.isNullOrBlank()) append(output)
+                    if (error.isNotBlank()) {
+                        if (isNotEmpty()) append("\n")
+                        append("Ошибки:\n")
+                        append(error)
+                    }
+                }
+            } else {
+                json.toString(2)
+            }
+        } catch (_: Exception) {
+            response
+        }
+    } finally {
+        connection.disconnect()
+    }
 }
 
 private fun loadChats(prefs: android.content.SharedPreferences): List<ChatSession> {
