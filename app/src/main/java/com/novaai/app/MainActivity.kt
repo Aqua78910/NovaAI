@@ -338,7 +338,7 @@ fun NovaApp() {
                                         "Новый диалог",
                                         emptyList()
                                     )
-                                    chats = listOf(newChat) + chats
+                                    chats.add(0, newChat)
                                     saveChats(prefs, chats)
                                     selectedChatId = newChat.id
                                     chatMenuOpen = false
@@ -394,8 +394,11 @@ fun NovaApp() {
                                                 "Новый диалог",
                                                 emptyList()
                                             )
-                                        chats = if (remaining.isEmpty())
-                                            listOf(next) else remaining
+                                        chats.clear()
+                                        chats.addAll(
+                                            if (remaining.isEmpty()) listOf(next)
+                                            else remaining
+                                        )
                                         saveChats(prefs, chats)
                                         selectedChatId = next.id
                                         chatMenuOpen = false
