@@ -135,6 +135,14 @@ fun NovaApp() {
     var attachment by remember { mutableStateOf<PickedAttachment?>(null) }
     var voiceListening by remember { mutableStateOf(false) }
     var speakReplies by remember { mutableStateOf(true) }
+    var encryptedStorageAvailable by remember { mutableStateOf(secretPrefs !== prefs) }
+    var localMemory by remember {
+        mutableStateOf(
+            secretPrefs.getString("localMemory", null)
+                ?: prefs.getString("localMemory", "")
+                ?: ""
+        )
+    }
     var speechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
     var tts by remember { mutableStateOf<TextToSpeech?>(null) }
     val scope = rememberCoroutineScope()
@@ -159,6 +167,18 @@ fun NovaApp() {
     LaunchedEffect(model) { prefs.edit().putString("model", model).apply() }
     LaunchedEffect(darkMode) { prefs.edit().putBoolean("darkMode", darkMode).apply() }
     LaunchedEffect(apiKey) { secretPrefs.edit().putString("apiKey", apiKey).apply() }
+    LaunchedEffect(localMemory) {
+        try {
+            secretPrefs.edit().putString("localMemory", localMemory).apply()
+            if (encryptedStorageAvailable) {
+                prefs.edit().remove("localMemory").apply()
+            }
+        } catch (_: Exception) {
+            prefs.edit().putString("localMemory", localMemory).apply()
+            encryptedStorageAvailable = false
+            status = "Защищённое хранилище недоступно. Память сохранена в обычных настройках."
+        }
+    }
 
     DisposableEffect(context) {
         tts = TextToSpeech(context) { result ->
@@ -249,17 +269,34 @@ fun NovaApp() {
         attachment = null
         busy = true
         status = "NOVA готовит ответ…"
-        val history = lines.dropLast(1).toList()
+        val history = limitContextHistory(lines.dropLast(1).toList())
+        val assistantLineIndex = lines.size
+        lines.add(ChatLine("assistant", ""))
         scope.launch {
             try {
                 val answer = withContext(Dispatchers.IO) {
-                    askNova(endpoint, apiKey, model, history, prompt, picked, selectedMode)
+                    askNova(endpoint, apiKey, model, history, prompt, picked, selectedMode, localMemory) { partial ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            if (assistantLineIndex in lines.indices) {
+                                lines[assistantLineIndex] =
+                                    lines[assistantLineIndex].copy(text = partial)
+                            }
+                        }
+                    }
                 }
-                lines.add(ChatLine("assistant", answer))
+                if (assistantLineIndex in lines.indices) {
+                    lines[assistantLineIndex] =
+                        lines[assistantLineIndex].copy(text = answer)
+                }
                 saveCurrentChat()
                 status = "Ответ получен · $selectedMode"
                 if (speakReplies) tts?.speak(answer.take(3500), TextToSpeech.QUEUE_FLUSH, null, "nova_reply")
             } catch (e: Exception) {
+                if (assistantLineIndex in lines.indices &&
+                    lines[assistantLineIndex].text.isBlank()
+                ) {
+                    lines.removeAt(assistantLineIndex)
+                }
                 status = "Ошибка: ${e.message ?: "не удалось подключиться"}"
             } finally {
                 busy = false
@@ -482,6 +519,23 @@ fun NovaApp() {
                     Text("API key", color = Muted, fontSize = 12.sp)
                     OutlinedTextField(apiKey, { apiKey = it }, singleLine = true, visualTransformation = PasswordVisualTransformation())
                     Text("Ключ хранится в зашифрованном хранилище Android, если оно доступно на устройстве.", color = Muted, fontSize = 11.sp)
+                    Text("Локальная память NOVA", color = Muted, fontSize = 12.sp)
+                    OutlinedTextField(
+                        value = localMemory,
+                        onValueChange = { localMemory = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("Например: мои цели, предпочтения и важные сведения…") },
+                        minLines = 3,
+                        maxLines = 5
+                    )
+                    Text(
+                        if (encryptedStorageAvailable)
+                            "Хранится в защищённом хранилище телефона. Передаётся модели вместе с сообщением."
+                        else
+                            "Защищённое хранилище недоступно: память хранится в обычных настройках. Передаётся модели вместе с сообщением.",
+                        color = Muted,
+                        fontSize = 11.sp
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Тёмная тема", modifier = Modifier.weight(1f))
                         Switch(checked = darkMode, onCheckedChange = { darkMode = it })
@@ -637,6 +691,32 @@ private fun readAttachment(context: Context, uri: Uri): PickedAttachment {
     }
 }
 
+private fun limitContextHistory(
+    history: List<ChatLine>,
+    maxMessages: Int = 24,
+    maxChars: Int = 24000
+): List<ChatLine> {
+    val result = mutableListOf<ChatLine>()
+    var totalChars = 0
+
+    for (line in history.asReversed().take(maxMessages)) {
+        val remaining = maxChars - totalChars
+        if (remaining <= 0) break
+
+        val text = if (line.text.length > remaining) {
+            "…[начало старого сообщения сокращено]…\n" +
+                line.text.takeLast((remaining - 50).coerceAtLeast(0))
+        } else {
+            line.text
+        }
+
+        result.add(line.copy(text = text))
+        totalChars += text.length
+    }
+
+    return result.asReversed()
+}
+
 private fun askNova(
     endpoint: String,
     key: String,
@@ -644,7 +724,9 @@ private fun askNova(
     history: List<ChatLine>,
     currentPrompt: String,
     attachment: PickedAttachment?,
-    mode: String
+    mode: String,
+    localMemory: String,
+    onUpdate: (String) -> Unit
 ): String {
     val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
@@ -657,7 +739,15 @@ private fun askNova(
     try {
         val messages = JSONArray()
         val instruction = novaModes.firstOrNull { it.first == mode }?.second ?: novaModes.first().second
-        messages.put(JSONObject().put("role", "system").put("content", instruction))
+        val fullInstruction = buildString {
+            append(instruction)
+            if (localMemory.isNotBlank()) {
+                append("\n\nДополнительная локальная память пользователя. "
+                    + "Используй её как справочный контекст:\n")
+                append(localMemory.take(6000))
+            }
+        }
+        messages.put(JSONObject().put("role", "system").put("content", fullInstruction))
         history.forEach { line ->
             messages.put(JSONObject().put("role", line.role).put("content", line.text))
         }
@@ -671,14 +761,68 @@ private fun askNova(
             }
         } else currentPrompt
         messages.put(JSONObject().put("role", "user").put("content", userContent))
-        val body = JSONObject().put("model", model).put("messages", messages).toString()
+        val body = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+            .put("stream", true)
+            .toString()
+
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        if (code !in 200..299) throw IllegalStateException("HTTP $code: ${response.take(600)}")
-        return JSONObject(response).getJSONArray("choices").getJSONObject(0)
-            .getJSONObject("message").getString("content")
+
+        val answer = StringBuilder()
+        var receivedChunks = false
+
+        val rawResponse = stream?.bufferedReader()?.use { reader ->
+            val raw = StringBuilder()
+            reader.forEachLine { line ->
+                raw.append(line).append('\n')
+                val trimmed = line.trim()
+                if (trimmed.startsWith("data:")) {
+                    val data = trimmed.removePrefix("data:").trim()
+                    if (data.isNotEmpty() && data != "[DONE]") {
+                        try {
+                            val delta = JSONObject(data)
+                                .optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("delta")
+                            val content = delta?.opt("content")
+                            if (content is String && content.isNotEmpty()) {
+                                answer.append(content)
+                                receivedChunks = true
+                                onUpdate(answer.toString())
+                            }
+                        } catch (_: Exception) {
+                            // Игнорируем служебные и неполные SSE-строки.
+                        }
+                    }
+                }
+            }
+            raw.toString()
+        }.orEmpty()
+
+        if (code !in 200..299) {
+            throw IllegalStateException("HTTP $code: ${rawResponse.take(600)}")
+        }
+
+        if (receivedChunks) return answer.toString()
+
+        // Совместимость с серверами, вернувшими обычный JSON вместо SSE.
+        val fallbackAnswer = try {
+            JSONObject(rawResponse)
+                .getJSONArray("choices")
+                .getJSONObject(0)
+                .getJSONObject("message")
+                .getString("content")
+        } catch (_: Exception) {
+            throw IllegalStateException(
+                "Сервер не вернул распознанный потоковый или обычный ответ."
+            )
+        }
+
+        onUpdate(fallbackAnswer)
+        return fallbackAnswer
     } finally {
         conn.disconnect()
     }
