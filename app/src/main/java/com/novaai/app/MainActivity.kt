@@ -130,6 +130,7 @@ fun NovaApp() {
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("NOVA готова. Выбери режим и начни диалог.") }
     var settingsOpen by remember { mutableStateOf(false) }
+    var chatMenuOpen by remember { mutableStateOf(false) }
     var selectedMode by remember { mutableStateOf("Обычный") }
     var modeMenuOpen by remember { mutableStateOf(false) }
     var attachment by remember { mutableStateOf<PickedAttachment?>(null) }
@@ -328,7 +329,84 @@ fun NovaApp() {
                         }
                     },
                     actions = {
-                        TextButton(onClick = { settingsOpen = true }) { Text("⚙", color = Violet, fontSize = 20.sp) }
+                        TextButton(
+                            onClick = {
+                                if (!busy) {
+                                    saveCurrentChat()
+                                    val newChat = ChatSession(
+                                        UUID.randomUUID().toString(),
+                                        "Новый диалог",
+                                        emptyList()
+                                    )
+                                    chats = listOf(newChat) + chats
+                                    saveChats(prefs, chats)
+                                    selectedChatId = newChat.id
+                                    chatMenuOpen = false
+                                    status = "Создан новый диалог."
+                                }
+                            },
+                            enabled = !busy
+                        ) {
+                            Text("+ Чат", color = Violet)
+                        }
+                        Box {
+                            TextButton(onClick = { chatMenuOpen = true }) {
+                                Text("История ▾", color = Cyan)
+                            }
+                            DropdownMenu(
+                                expanded = chatMenuOpen,
+                                onDismissRequest = { chatMenuOpen = false }
+                            ) {
+                                chats.forEach { chat ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (chat.id == selectedChatId)
+                                                    "✓ ${chat.title}"
+                                                else chat.title,
+                                                maxLines = 1
+                                            )
+                                        },
+                                        onClick = {
+                                            if (!busy && chat.id != selectedChatId) {
+                                                saveCurrentChat()
+                                                selectedChatId = chat.id
+                                                chatMenuOpen = false
+                                                status = "Открыт диалог: ${chat.title}"
+                                            } else {
+                                                chatMenuOpen = false
+                                            }
+                                        },
+                                        enabled = !busy
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Удалить текущий диалог") },
+                                    enabled = !busy,
+                                    onClick = {
+                                        val remaining = chats.filterNot {
+                                            it.id == selectedChatId
+                                        }
+                                        val next = remaining.firstOrNull()
+                                            ?: ChatSession(
+                                                UUID.randomUUID().toString(),
+                                                "Новый диалог",
+                                                emptyList()
+                                            )
+                                        chats = if (remaining.isEmpty())
+                                            listOf(next) else remaining
+                                        saveChats(prefs, chats)
+                                        selectedChatId = next.id
+                                        chatMenuOpen = false
+                                        status = "Диалог удалён."
+                                    }
+                                )
+                            }
+                        }
+                        TextButton(onClick = { settingsOpen = true }) {
+                            Text("⚙", color = Violet, fontSize = 20.sp)
+                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
                 )
