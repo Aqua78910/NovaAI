@@ -8,14 +8,25 @@ on:
       - "cloud/nova-code-engine/**"
       - ".github/workflows/deploy-nova-worker.yml"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-cloud-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          package-manager-cache: false
 
       - name: Deploy Worker
         env:
@@ -28,11 +39,15 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ONLINECOMPILER_API_KEY: ${{ secrets.ONLINECOMPILER_API_KEY }}
-        run: printf '%s' "$ONLINECOMPILER_API_KEY" | npx --yes wrangler@4 secret put ONLINECOMPILER_API_KEY --config cloud/nova-code-engine/wrangler.toml
+        run: |
+          test -n "$ONLINECOMPILER_API_KEY"
+          printf '%s' "$ONLINECOMPILER_API_KEY" | npx --yes wrangler@4 secret put ONLINECOMPILER_API_KEY --config cloud/nova-code-engine/wrangler.toml
 
       - name: Set NOVA token
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           NOVA_APP_TOKEN: ${{ secrets.NOVA_APP_TOKEN }}
-        run: printf '%s' "$NOVA_APP_TOKEN" | npx --yes wrangler@4 secret put NOVA_APP_TOKEN --config cloud/nova-code-engine/wrangler.toml
+        run: |
+          test -n "$NOVA_APP_TOKEN"
+          printf '%s' "$NOVA_APP_TOKEN" | npx --yes wrangler@4 secret put NOVA_APP_TOKEN --config cloud/nova-code-engine/wrangler.toml
