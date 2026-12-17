@@ -5,6 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.Image
+import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -216,6 +220,35 @@ fun NovaApp() {
         }
     }
 
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap: Bitmap? ->
+        if (bitmap != null) {
+            try {
+                val output = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 88, output)
+                val bytes = output.toByteArray()
+                attachment = PickedAttachment(
+                    "Фото с камеры.jpg",
+                    "image/jpeg",
+                    imageBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                )
+                status = "Фото с камеры добавлено."
+            } catch (e: Exception) {
+                status = "Не удалось обработать фото: ${e.message}"
+            }
+        }
+    }
+
+    val attachmentPreview = remember(attachment?.imageBase64) {
+        attachment?.imageBase64?.let { encoded ->
+            runCatching {
+                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+
     val chats = remember {
         mutableStateListOf<ChatSession>().apply {
             addAll(loadChats(prefs))
@@ -269,7 +302,7 @@ fun NovaApp() {
         message = ""
         attachment = null
         busy = true
-        status = "NOVA готовит ответ…"
+        status = if (picked?.imageBase64 != null) "NOVA анализирует изображение…" else "NOVA готовит ответ…"
         val history = limitContextHistory(lines.dropLast(1).toList())
         val assistantLineIndex = lines.size
         lines.add(ChatLine("assistant", ""))
@@ -510,6 +543,13 @@ fun NovaApp() {
                 if (attachment != null) {
                     Surface(color = Violet.copy(alpha = 0.14f), shape = RoundedCornerShape(12.dp)) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (attachmentPreview != null) {
+                                Image(
+                                    bitmap = attachmentPreview,
+                                    contentDescription = "Предпросмотр фото",
+                                    modifier = Modifier.size(58.dp)
+                                )
+                            }
                             Text("📎 ${attachment?.name}", modifier = Modifier.weight(1f), fontSize = 12.sp)
                             TextButton(onClick = { attachment = null }) { Text("Убрать") }
                         }
@@ -525,6 +565,12 @@ fun NovaApp() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = { fileLauncher.launch(arrayOf("image/*", "application/pdf", "text/plain")) }, enabled = !busy) {
                                 Text("＋", color = Violet, fontSize = 25.sp)
+                            }
+                            IconButton(
+                                onClick = { cameraLauncher.launch(null) },
+                                enabled = !busy
+                            ) {
+                                Text("📷", fontSize = 20.sp)
                             }
                             OutlinedTextField(
                                 value = message,
@@ -843,7 +889,7 @@ private fun askNova(
         } else currentPrompt
         messages.put(JSONObject().put("role", "user").put("content", userContent))
         val body = JSONObject()
-            .put("model", model)
+            .put("model", if (attachment?.imageBase64 != null) "@cf/qwen/qwen3.8-27b" else model)
             .put("messages", messages)
             .put("stream", true)
             .toString()
