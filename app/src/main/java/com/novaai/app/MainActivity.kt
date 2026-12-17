@@ -161,6 +161,13 @@ fun NovaApp() {
     var pythonInput by remember { mutableStateOf("") }
     var pythonOutput by remember { mutableStateOf("Здесь появится результат выполнения.") }
     var pythonRunning by remember { mutableStateOf(false) }
+    var pythonPrompt by remember { mutableStateOf("") }
+    var pythonGenerating by remember { mutableStateOf(false) }
+    var pythonRenameOpen by remember { mutableStateOf(false) }
+    var pythonRenameValue by remember { mutableStateOf("") }
+    var pythonDeleteOpen by remember { mutableStateOf(false) }
+    var pythonReplaceConfirmOpen by remember { mutableStateOf(false) }
+    var pythonPendingCode by remember { mutableStateOf("") }
     var novaCloudToken by remember {
         mutableStateOf(secretPrefs.getString("novaCloudToken", "") ?: "")
     }
@@ -263,6 +270,25 @@ fun NovaApp() {
                     status = "Файл добавлен: ${attachment?.name}"
                 } catch (e: Exception) {
                     status = "Не удалось прочитать файл: ${e.message ?: "ошибка"}"
+                }
+            }
+        }
+    }
+
+    val pythonExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/x-python")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use {
+                            it.write(pythonCode.toByteArray(Charsets.UTF_8))
+                        } ?: error("Не удалось открыть файл")
+                    }
+                    status = "Проект экспортирован в Python-файл."
+                } catch (e: Exception) {
+                    status = "Ошибка экспорта: ${e.message}"
                 }
             }
         }
@@ -805,6 +831,122 @@ fun NovaApp() {
                         color = Color.Gray,
                         fontSize = 11.sp
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        TextButton(onClick = {
+                            pythonRenameValue = selectedPythonProject
+                            pythonRenameOpen = true
+                        }) { Text("Имя") }
+
+                        TextButton(
+                            onClick = { pythonDeleteOpen = true },
+                            enabled = pythonProjects.size > 1
+                        ) { Text("Удалить") }
+
+                        TextButton(onClick = {
+                            val safeName = selectedPythonProject
+                                .replace(Regex("[^A-Za-z0-9А-Яа-я_-]"), "_")
+                                .ifBlank { "nova_project" }
+                            pythonExportLauncher.launch("$safeName.py")
+                        }) { Text("Экспорт .py") }
+                    }
+
+                    Text(
+                        "АВТОПРОГРАММИРОВАНИЕ NOVA",
+                        color = Cyan,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = pythonPrompt,
+                        onValueChange = { pythonPrompt = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Опиши программу своими словами") },
+                        placeholder = { Text("Например: калькулятор с историей вычислений") },
+                        minLines = 2,
+                        maxLines = 4
+                    )
+                    Button(
+                        onClick = {
+                            when {
+                                endpoint.isBlank() ->
+                                    pythonOutput = "Сначала укажи API endpoint в настройках."
+                                pythonPrompt.isBlank() ->
+                                    pythonOutput = "Опиши задачу для NOVA."
+                                pythonGenerating || pythonRunning -> Unit
+                                else -> {
+                                    pythonGenerating = true
+                                    pythonOutput = "NOVA разрабатывает программу…"
+                                    scope.launch {
+                                        try {
+                                            val answer = withContext(Dispatchers.IO) {
+                                                askNova(
+                                                    endpoint,
+                                                    apiKey,
+                                                    model,
+                                                    emptyList(),
+                                                    "Ты профессиональный Python-разработчик. " +
+                                                        "Напиши полностью рабочую программу на Python " +
+                                                        "по заданию пользователя. Верни код программы. " +
+                                                        "Не запускай и не объясняй его. Задание:\n" +
+                                                    pythonPrompt,
+
+                                                    null,
+                                                    "Программист",
+                                                    localMemory
+                                                ) { }
+                                            }
+
+                                            val fenced = Regex(
+                                                "(?is)```(?:python)?\\s*(.*?)```"
+                                            ).find(answer)
+                                            val code = (fenced?.groupValues?.get(1)
+                                                ?: answer).trim()
+
+                                            if (code.isBlank()) {
+                                                pythonOutput = "NOVA не вернула код. Уточни задачу."
+                                            } else {
+                                                pythonPendingCode = code
+                                                if (pythonCode.isNotBlank()) {
+                                                    pythonReplaceConfirmOpen = true
+                                                    pythonOutput =
+                                                        "Код готов. Подтверди замену текущего кода."
+                                                } else {
+                                                    pythonCode = code
+                                                    pythonProjects =
+                                                        pythonProjects + (selectedPythonProject to code)
+                                                    pythonOutput =
+                                                        "Код создан. Проверь его перед запуском."
+                                                    pythonPrompt = ""
+                                                }
+                                            }
+                                        } catch (e: Exception) {
+                                            pythonOutput =
+                                                "Ошибка генерации: ${e.message ?: "ошибка API"}"
+                                        } finally {
+                                            pythonGenerating = false
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !pythonGenerating && !pythonRunning,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (pythonGenerating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("NOVA пишет код…")
+                        } else {
+                            Text("Создать код с NOVA")
+                        }
+                    }
+
                     OutlinedTextField(
                         value = pythonCode,
                         onValueChange = { pythonCode = it },
@@ -917,6 +1059,110 @@ fun NovaApp() {
                 ) {
                     Text("Закрыть")
                 }
+            }
+        )
+    }
+
+
+    if (pythonRenameOpen) {
+        AlertDialog(
+            onDismissRequest = { pythonRenameOpen = false },
+            title = { Text("Переименовать проект") },
+            text = {
+                OutlinedTextField(
+                    value = pythonRenameValue,
+                    onValueChange = { pythonRenameValue = it },
+                    singleLine = true,
+                    label = { Text("Новое название") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val newName = pythonRenameValue.trim()
+                    when {
+                        newName.isBlank() ->
+                            status = "Название не может быть пустым."
+                        newName != selectedPythonProject &&
+                            pythonProjects.containsKey(newName) ->
+                            status = "Такой проект уже существует."
+                        else -> {
+                            val updated = linkedMapOf<String, String>()
+                            pythonProjects.forEach { (name, code) ->
+                                if (name == selectedPythonProject) {
+                                    updated[newName] = pythonCode
+                                } else {
+                                    updated[name] = code
+                                }
+                            }
+                            pythonProjects = updated
+                            selectedPythonProject = newName
+                            pythonRenameOpen = false
+                        }
+                    }
+                }) { Text("Сохранить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pythonRenameOpen = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (pythonDeleteOpen) {
+        AlertDialog(
+            onDismissRequest = { pythonDeleteOpen = false },
+            title = { Text("Удалить проект?") },
+            text = { Text("Проект «$selectedPythonProject» будет удалён.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val remaining = pythonProjects.filterKeys {
+                        it != selectedPythonProject
+                    }
+                    if (remaining.isNotEmpty()) {
+                        val next = remaining.keys.first()
+                        pythonProjects = remaining
+                        selectedPythonProject = next
+                        pythonCode = remaining[next] ?: ""
+                    }
+                    pythonDeleteOpen = false
+                }) { Text("Удалить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pythonDeleteOpen = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (pythonReplaceConfirmOpen) {
+        AlertDialog(
+            onDismissRequest = { pythonReplaceConfirmOpen = false },
+            title = { Text("Заменить код проекта?") },
+            text = {
+                Text(
+                    "Текущий код будет заменён. Если хочешь сохранить его, " +
+                    "сначала нажми «Экспорт .py»."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pythonCode = pythonPendingCode
+                    pythonProjects =
+                        pythonProjects + (selectedPythonProject to pythonPendingCode)
+                    pythonPendingCode = ""
+                    pythonPrompt = ""
+                    pythonReplaceConfirmOpen = false
+                    pythonOutput = "Новый код сохранён. Проверь его перед запуском."
+                }) { Text("Заменить код") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pythonPendingCode = ""
+                    pythonReplaceConfirmOpen = false
+                    pythonOutput = "Замена отменена. Старый код сохранён."
+                }) { Text("Оставить старый код") }
             }
         )
     }
